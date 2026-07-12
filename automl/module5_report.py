@@ -27,7 +27,7 @@ from sklearn.metrics import (
     confusion_matrix, classification_report,
     roc_curve, auc,
     mean_squared_error, r2_score, mean_absolute_error,
-    ConfusionMatrixDisplay,
+    ConfusionMatrixDisplay, accuracy_score, f1_score,
 )
 
 warnings.filterwarnings("ignore")

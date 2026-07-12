@@ -13,8 +13,11 @@ import pandas as pd
 import warnings
 import logging
 import time
+import math
+import gc
+import json
 from copy import deepcopy
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from scipy.stats import norm
 
@@ -86,15 +89,18 @@ CLASSIFICATION_PORTFOLIO = {
             "l1_ratio":("float",   [0.0, 1.0]),
         },
     },
-    "SVM": {
-        "estimator_class": SVC,
-        "fixed": {"probability": True, "random_state": 42},
-        "search_space": {
-            "C":      ("log_float", [0.01, 100]),
-            "kernel": ("choice",    ["rbf", "poly", "linear"]),
-            "gamma":  ("choice",    ["scale", "auto"]),
-        },
-    },
+    # SVM removed from default portfolio: RBF kernel is O(n²·d) and
+    # becomes the dominant bottleneck on high-dimensional feature sets.
+    # Re-add here manually for small datasets (< 500 rows, < 20 features).
+    # "SVM": {
+    #     "estimator_class": SVC,
+    #     "fixed": {"probability": True, "random_state": 42},
+    #     "search_space": {
+    #         "C":      ("log_float", [0.01, 100]),
+    #         "kernel": ("choice",    ["rbf", "poly", "linear"]),
+    #         "gamma":  ("choice",    ["scale", "auto"]),
+    #     },
+    # },
 }
 
 REGRESSION_PORTFOLIO = {
@@ -147,6 +153,64 @@ REGRESSION_PORTFOLIO = {
 
 
 # ------------------------------------------------------------------
+# Trial Storage Backends (3C — Distributed HPO Cache)
+# ------------------------------------------------------------------
+
+@runtime_checkable
+class TrialBackend(Protocol):
+    """Pluggable storage interface for TPE trial history."""
+    def load_trials(self) -> list[dict]: ...
+    def save_trial(self, trial: dict) -> None: ...
+
+
+class InMemoryBackend:
+    """Default in-process storage (zero external dependencies)."""
+    def __init__(self):
+        self._trials: list[dict] = []
+
+    def load_trials(self) -> list[dict]:
+        return list(self._trials)
+
+    def save_trial(self, trial: dict) -> None:
+        self._trials.append(trial)
+
+
+class RedisBackend:
+    """
+    Redis-backed trial storage.
+    Each trial is JSON-encoded and appended to a Redis list.
+
+    Usage::
+
+        import redis
+        r = redis.Redis(host="localhost", port=6379)
+        backend = RedisBackend(r, experiment_id="automl_run_1")
+        tpe = TPEOptimizer(backend=backend)
+    """
+    def __init__(self, client, experiment_id: str = "automl_default"):
+        self._client = client
+        self._key    = f"tpe:trials:{experiment_id}"
+
+    @staticmethod
+    def _sanitize(obj):
+        """Recursively coerce numpy scalars to Python natives for JSON."""
+        if isinstance(obj, dict):
+            return {k: RedisBackend._sanitize(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [RedisBackend._sanitize(v) for v in obj]
+        if hasattr(obj, "item"):          # numpy scalar
+            return obj.item()
+        return obj
+
+    def load_trials(self) -> list[dict]:
+        raw = self._client.lrange(self._key, 0, -1)
+        return [json.loads(r) for r in raw]
+
+    def save_trial(self, trial: dict) -> None:
+        self._client.rpush(self._key, json.dumps(self._sanitize(trial)))
+
+
+# ------------------------------------------------------------------
 # Bayesian Optimization (TPE-style)
 # ------------------------------------------------------------------
 
@@ -158,11 +222,17 @@ class TPEOptimizer:
     """
 
     def __init__(self, n_startup_trials: int = 10, gamma: float = 0.25,
-                 random_state: int = 42):
+                 random_state: int = 42,
+                 backend: TrialBackend | None = None):
         self.n_startup = n_startup_trials
-        self.gamma = gamma           # top fraction → "good" set
-        self.rng = np.random.RandomState(random_state)
-        self.trials: list[dict] = []
+        self.gamma     = gamma
+        self.rng       = np.random.RandomState(random_state)
+        self._backend  = backend if backend is not None else InMemoryBackend()
+
+    @property
+    def trials(self) -> list[dict]:
+        """Always read from backend — transparent to in-memory or Redis."""
+        return self._backend.load_trials()
 
     def suggest(self, search_space: dict) -> dict:
         """Suggest next hyperparameter configuration."""
@@ -171,10 +241,13 @@ class TPEOptimizer:
         return self._tpe_sample(search_space)
 
     def report(self, params: dict, score: float):
-        self.trials.append({"params": params, "score": score})
+        self._backend.save_trial({"params": params, "score": score})
 
     def best(self) -> tuple[dict, float]:
-        best_t = max(self.trials, key=lambda t: t["score"])
+        trials = self.trials
+        if not trials:
+            raise ValueError("No trials recorded yet.")
+        best_t = max(trials, key=lambda t: t["score"])
         return best_t["params"], best_t["score"]
 
     # ---- internal ----
@@ -279,6 +352,7 @@ class AutoModelSelector:
         ensemble_top_k: int = 3,
         verbose: bool = True,
         random_state: int = 42,
+        use_class_weight: bool = False,
     ):
         self.task_type = task_type
         self.n_trials = n_trials_per_model
@@ -286,6 +360,7 @@ class AutoModelSelector:
         self.ensemble_top_k = ensemble_top_k
         self.verbose = verbose
         self.random_state = random_state
+        self.use_class_weight = use_class_weight
 
         self.model_results_: list[dict] = []
         self.best_model_ = None
@@ -350,52 +425,115 @@ class AutoModelSelector:
 
     def _optimize_model(self, name: str, config: dict,
                          X: pd.DataFrame, y: pd.Series) -> dict:
-        cls = config["estimator_class"]
+        """
+        TPE with Successive Halving (Hyperband-lite) pruning.
+
+        Budget proxy:
+        - Tree models   → scale ``n_estimators``
+        - Linear models → scale the number of training rows (data fraction)
+        Halving factor η = 3; each bracket round eliminates the bottom 50%.
+        """
+        cls   = config["estimator_class"]
         fixed = config["fixed"]
         space = config["search_space"]
+        ETA   = 3
+        HAS_N_EST = "n_estimators" in space
 
         cv = (StratifiedKFold(n_splits=self.n_cv, shuffle=True, random_state=42)
               if self._is_classification else
               KFold(n_splits=self.n_cv, shuffle=True, random_state=42))
 
         scoring = self._scoring_metric()
-        tpe = TPEOptimizer(n_startup_trials=min(10, self.n_trials // 2),
-                            random_state=self.random_state)
+        tpe = TPEOptimizer(
+            n_startup_trials=min(10, self.n_trials // 2),
+            random_state=self.random_state,
+        )
 
         t0 = time.time()
-        best_score = -np.inf
-        best_params = {}
 
-        for trial in range(self.n_trials):
-            raw_params = tpe.suggest(space)
-            params = self._resolve_params(name, raw_params, fixed)
+        # ── Bracket parameters ──────────────────────────────────────────────
+        n_rounds    = max(1, math.floor(math.log(self.n_trials, ETA)))
+        n_est_range = space.get("n_estimators", ("int", [50, 300]))[1]
+        min_budget  = max(20, n_est_range[0] // ETA) if HAS_N_EST else None
+        max_budget  = n_est_range[1]                  if HAS_N_EST else None
 
-            try:
-                estimator = cls(**params)
-                scores = cross_val_score(estimator, X, y, cv=cv,
-                                         scoring=scoring, n_jobs=-1)
-                score = float(np.mean(scores))
-            except Exception as e:
-                score = -np.inf
+        # 1. Sample full pool
+        candidates      = [tpe.suggest(space) for _ in range(self.n_trials)]
+        candidate_scores = [-np.inf] * len(candidates)
+        best_score  = -np.inf
+        best_params: dict = {}
 
-            tpe.report(raw_params, score)
+        for rnd in range(n_rounds + 1):
+            # Budget for this round
+            if HAS_N_EST:
+                budget = int(min(max_budget,
+                                 min_budget * (ETA ** rnd)))
+                budget_label = f"n_est={budget}"
+            else:
+                frac  = min(1.0, 1.0 / (ETA ** (n_rounds - rnd)))
+                n_rows = max(200, int(len(X) * frac))
+                budget_label = f"rows={n_rows}"
 
-            if score > best_score:
-                best_score = score
-                best_params = params
-                if self.verbose and trial % 5 == 0:
-                    self._log(f"  Trial {trial+1}: {score:.4f} ↑")
+            self._log(f"  SH Round {rnd + 1}/{n_rounds + 1} — "
+                      f"{budget_label} — {len(candidates)} configs")
 
-        # Refit on full data with best params
+            for i, raw_params in enumerate(candidates):
+                trial_params = dict(raw_params)
+                if HAS_N_EST:
+                    trial_params["n_estimators"] = budget
+                resolved = self._resolve_params(name, trial_params, fixed)
+
+                try:
+                    estimator = cls(**resolved)
+                    if HAS_N_EST:
+                        scores = cross_val_score(
+                            estimator, X, y, cv=cv,
+                            scoring=scoring, n_jobs=-1)
+                    else:
+                        X_sub = X.iloc[:n_rows]
+                        y_sub = y.iloc[:n_rows]
+                        scores = cross_val_score(
+                            estimator, X_sub, y_sub, cv=cv,
+                            scoring=scoring, n_jobs=-1)
+                    score = float(np.mean(scores))
+                except Exception:
+                    score = -np.inf
+                finally:
+                    del estimator
+                    gc.collect()
+
+                candidate_scores[i] = score
+                tpe.report(raw_params, score)
+
+                if score > best_score:
+                    best_score = score
+                    # Store canonical params at full budget
+                    best_raw   = raw_params
+
+            # ── Prune bottom 50% ───────────────────────────────────────────────
+            if rnd < n_rounds:
+                ranked = sorted(zip(candidate_scores, candidates),
+                                key=lambda x: x[0], reverse=True)
+                keep_n           = max(1, len(ranked) // 2)
+                candidate_scores = [s for s, _ in ranked[:keep_n]]
+                candidates       = [p for _, p in ranked[:keep_n]]
+
+        # Resolve best params at full budget
+        best_final = dict(best_raw)
+        if HAS_N_EST:
+            best_final["n_estimators"] = max_budget
+        best_params = self._resolve_params(name, best_final, fixed)
+
+        # Refit on full data
         best_estimator = cls(**best_params)
         best_estimator.fit(X, y)
 
         return {
-            "model_name": name,
-            "best_score": best_score,
-            "best_params": best_params,
+            "model_name":   name,
+            "best_score":   best_score,
+            "best_params":  best_params,
             "fitted_model": best_estimator,
-            "elapsed": time.time() - t0,
+            "elapsed":      time.time() - t0,
         }
 
     # ------------------------------------------------------------------
@@ -448,6 +586,14 @@ class AutoModelSelector:
         if model_name == "LogisticRegression":
             if params.get("penalty") != "elasticnet":
                 params.pop("l1_ratio", None)
+        # Inject class_weight for classifiers when imbalance detected
+        _CW_SUPPORTED = {
+            "GradientBoosting", "RandomForest", "ExtraTrees",
+            "LogisticRegression", "SVM",
+        }
+        if self.use_class_weight and self._is_classification:
+            if model_name in _CW_SUPPORTED:
+                params["class_weight"] = "balanced"
         return params
 
     def _log(self, msg: str):

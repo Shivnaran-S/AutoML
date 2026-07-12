@@ -15,6 +15,7 @@ import logging
 
 from sklearn.ensemble import IsolationForest
 from sklearn.impute import KNNImputer, SimpleImputer
+from sklearn.model_selection import KFold
 from sklearn.preprocessing import (
     StandardScaler, RobustScaler, OrdinalEncoder, LabelEncoder
 )
@@ -45,9 +46,10 @@ class AutoCleaner:
         self._numeric_cols: list = []
         self._cat_cols: list = []
         self._ohe_cols: list = []
-        self._ord_cols: list = []
+        self._te_cols: list = []           # high-cardinality → target encode
         self._ohe_categories: dict = {}
-        self._ord_encoder: OrdinalEncoder | None = None
+        self._te_maps: dict = {}           # col → {category: target_mean}
+        self._te_global: dict = {}         # col → global target mean (fallback)
         self._knn_imputer: KNNImputer | None = None
         self._scalers: dict = {}           # col → scaler
         self._outlier_caps: dict = {}      # col → (lower, upper)
@@ -238,30 +240,64 @@ class AutoCleaner:
         if fit:
             self._ohe_cols = [c for c in cat_cols
                               if df[c].nunique() <= self.OHE_CARDINALITY_LIMIT]
-            self._ord_cols = [c for c in cat_cols
-                              if df[c].nunique() > self.OHE_CARDINALITY_LIMIT]
-            if self._ord_cols:
-                self._ord_encoder = OrdinalEncoder(
-                    handle_unknown="use_encoded_value", unknown_value=-1)
-                self._ord_encoder.fit(df[self._ord_cols])
+            self._te_cols  = [c for c in cat_cols
+                              if df[c].nunique() >  self.OHE_CARDINALITY_LIMIT]
 
-        # One-Hot Encoding
+        # ── One-Hot Encoding (low cardinality) ────────────────────────────────
         if self._ohe_cols:
             ohe_present = [c for c in self._ohe_cols if c in df.columns]
             if fit:
                 for col in ohe_present:
-                    self._ohe_categories[col] = sorted(df[col].dropna().unique().tolist())
+                    self._ohe_categories[col] = sorted(
+                        df[col].dropna().unique().tolist()
+                    )
             for col in ohe_present:
                 cats = self._ohe_categories.get(col, [])
                 for cat in cats:
-                    df[f"{col}__{cat}"] = (df[col] == cat).astype(int)
+                    df[f"{col}__{cat}"] = (df[col] == cat).astype("int8")
                 df.drop(columns=[col], inplace=True)
 
-        # Ordinal Encoding for high-cardinality
-        if self._ord_cols and self._ord_encoder:
-            ord_present = [c for c in self._ord_cols if c in df.columns]
-            if ord_present:
-                df[ord_present] = self._ord_encoder.transform(df[ord_present])
+        # ── Cross-Validated Target Encoding (high cardinality) ─────────────────
+        if fit and self._te_cols and self.target_col in df.columns:
+            y  = df[self.target_col].astype(float)
+            kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+            for col in self._te_cols:
+                if col not in df.columns:
+                    continue
+                global_mean = float(y.mean())
+                self._te_global[col] = global_mean
+                encoded = pd.Series(np.full(len(df), global_mean, dtype="float32"),
+                                    index=df.index)
+
+                for tr_idx, val_idx in kf.split(df):
+                    tr_y    = y.iloc[tr_idx]
+                    tr_col  = df[col].iloc[tr_idx]
+                    val_col = df[col].iloc[val_idx]
+                    # Aggregate: mean target per category in the training fold
+                    mapping = tr_col.groupby(tr_col.values).agg(
+                        lambda s: tr_y.iloc[s.index if hasattr(s.index, 'iloc') else list(range(len(s)))].mean()
+                    )
+                    # Safer: build mapping via pandas groupby
+                    _map = tr_y.groupby(tr_col.values).mean()
+                    encoded.iloc[val_idx] = val_col.map(_map).fillna(global_mean).values
+
+                # Full-data map stored for inference
+                self._te_maps[col] = y.groupby(df[col].values).mean().to_dict()
+                df[f"te_{col}"] = encoded.astype("float32")
+                df.drop(columns=[col], inplace=True)
+                self._log(f"Target-encoded '{col}' (5-fold CV, {df[f'te_{col}'].nunique()} unique values).")
+
+        elif not fit and self._te_cols:
+            for col in self._te_cols:
+                if col not in df.columns:
+                    continue
+                mapping  = self._te_maps.get(col, {})
+                fallback = self._te_global.get(col, 0.0)
+                df[f"te_{col}"] = (
+                    df[col].map(mapping).fillna(fallback).astype("float32")
+                )
+                df.drop(columns=[col], inplace=True)
 
         return df
 

@@ -7,7 +7,7 @@
 
 ## Overview
 
-A fully autonomous, modular AutoML framework for tabular data. Pass in a raw CSV (or DataFrame) with a target column — get back an optimised, explainable ML model and a full HTML report.
+A fully autonomous, modular AutoML framework for tabular data. Pass in a raw CSV (or DataFrame) with a target column — get back an optimised, explainable ML model, a strict `scikit-learn` compatible pipeline, and a full HTML report.
 
 **Supported task types (auto-detected):**
 - Binary Classification
@@ -23,8 +23,8 @@ Raw Data
    │
    ▼
 ┌─────────────────────────────────┐
-│  Module 1 · AutoEDA             │  Ingest → Semantic types → Statistical profile
-│  module1_eda.py                 │  Multicollinearity · Task-type detection
+│  Module 1 · AutoEDA             │  Out-of-core Ingestion (Polars/Dask/Chunking)
+│  module1_eda.py                 │  Semantic types · Multicollinearity · Task-type
 └──────────────┬──────────────────┘
                │
                ▼
@@ -36,14 +36,15 @@ Raw Data
                ▼
 ┌─────────────────────────────────┐
 │  Module 3 · AutoFE              │  Deep Feature Synthesis (log · ratios · poly)
-│  module3_features.py            │  Mutual Information filter · RF importance pruning
+│  module3_features.py            │  TF-IDF (text) · Cyclical/Rolling (time-series)
+│                                 │  Mutual Information filter · RF pruning
 └──────────────┬──────────────────┘
                │
                ▼
 ┌─────────────────────────────────┐
 │  Module 4 · AutoHPO             │  Portfolio: GradientBoosting · RandomForest ·
 │  module4_hpo.py                 │  ExtraTrees · LogReg/Ridge · SVM · ElasticNet
-│                                 │  Bayesian Optimisation (TPE) via scipy
+│                                 │  Successive Halving / Bayesian Optimisation
 │                                 │  Soft-voting ensemble of top-k models
 └──────────────┬──────────────────┘
                │
@@ -55,7 +56,7 @@ Raw Data
 └──────────────┬──────────────────┘
                │
                ▼
-      Optimised Model + HTML Report
+      Optimised sklearn Pipeline + HTML Report
 ```
 
 ---
@@ -80,7 +81,7 @@ pipeline.fit("data.csv")           # raw CSV or pd.DataFrame
 predictions = pipeline.predict(X_new)
 probabilities = pipeline.predict_proba(X_new)   # classification only
 
-# Save / load
+# Save / load (strict sklearn pipeline)
 pipeline.save("my_pipeline.pkl")
 pipeline = AutoMLPipeline.load("my_pipeline.pkl")
 ```
@@ -123,24 +124,19 @@ preds = sel.predict(X_test)
 
 ## Demo Datasets
 
-Three synthetic datasets are provided in `demo_data/`:
+The demo notebook automatically fetches and evaluates the framework on standard real-world datasets:
 
-| File | Task | Rows | Target |
+| Dataset | Task | Source | Target |
 |------|------|------|--------|
-| `classification_binary.csv` | Binary | 1500 | `churn` |
-| `classification_multiclass.csv` | Multi-class | 150 | `target` |
-| `regression.csv` | Regression | 1200 | `sale_price` |
-
-Generate them (already done):
-```bash
-python generate_demo_data.py
-```
+| **Titanic** | Binary Classification | Seaborn (`sns.load_dataset`) | `survived` |
+| **Iris** | Multi-class Classification | Sklearn (`load_iris`) | `target` |
+| **California Housing** | Regression | Sklearn (`fetch_california_housing`) | `MedHouseVal` |
 
 ---
 
 ## Demo Notebook
 
-Open `AutoML_Demo.ipynb` in Jupyter. It walks through all three datasets end-to-end with output charts.
+Open `AutoML_Demo.ipynb` in Jupyter. It walks through all three real-world datasets end-to-end and saves the output charts to the `outputs` directory.
 
 ```bash
 jupyter notebook AutoML_Demo.ipynb
@@ -152,12 +148,13 @@ jupyter notebook AutoML_Demo.ipynb
 
 | Component | Implementation |
 |-----------|---------------|
+| Ingestion | Out-of-core chunking via **Polars/Dask** for large datasets. |
 | Anomaly detection | `IsolationForest` (contamination=5%) |
 | Missing value imputation | `KNNImputer` (k=5, distance-weighted) |
-| Scaling | `RobustScaler` (skew>1) / `StandardScaler` otherwise |
-| Feature synthesis | Log1p transforms, ratio features, degree-2 polynomial interactions |
+| Feature synthesis | Log1p, ratio features, degree-2 poly, TF-IDF (text), Cyclical/Rolling (temporal) |
 | Feature selection | Mutual Information (top 60%) → RF importance threshold |
-| HPO algorithm | Bayesian TPE (implemented from scratch via `scipy.stats`) |
+| HPO algorithm | Successive Halving / Bayesian TPE |
+| Pipeline output | Strict `sklearn.pipeline.Pipeline` compatible objects for robust serialization |
 | CV metric | ROC-AUC (binary) · F1-weighted (multiclass) · R² (regression) |
 | Ensemble | Soft-voting (classification) · Averaging (regression) |
 
@@ -169,19 +166,14 @@ jupyter notebook AutoML_Demo.ipynb
 automl/
 ├── automl/
 │   ├── __init__.py
-│   ├── module1_eda.py          # AutoEDA
+│   ├── module1_eda.py          # AutoEDA (Out-of-core ingestion)
 │   ├── module2_cleaning.py     # AutoCleaner
-│   ├── module3_features.py     # AutoFeatureEngineer
-│   ├── module4_hpo.py          # AutoModelSelector + TPEOptimizer
-│   ├── module5_report.py       # AutoReporter
+│   ├── module3_features.py     # AutoFeatureEngineer (TF-IDF, Time-Series)
+│   ├── module4_hpo.py          # AutoModelSelector (Successive Halving)
+│   ├── module5_report.py       # AutoReporter (Dashboard)
 │   └── pipeline.py             # AutoMLPipeline (orchestrator)
-├── demo_data/
-│   ├── classification_binary.csv
-│   ├── classification_multiclass.csv
-│   └── regression.csv
 ├── outputs/                    # generated reports and saved models
-├── AutoML_Demo.ipynb
-├── generate_demo_data.py
+├── AutoML_Demo.ipynb           # End-to-end evaluation on famous datasets
 ├── requirements.txt
 └── README.md
 ```
@@ -198,5 +190,3 @@ Install:
 ```bash
 pip install -r requirements.txt
 ```
-
-No LightGBM, XGBoost, or Optuna required — the framework is fully self-contained using scikit-learn and a custom TPE implementation.

@@ -13,6 +13,7 @@ import warnings
 import logging
 from itertools import combinations
 
+from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.feature_selection import (
     mutual_info_classif, mutual_info_regression, SelectPercentile
 )
@@ -51,6 +52,13 @@ class AutoFeatureEngineer:
         self._poly_source_cols: list = []
         self._ratio_pairs: list = []
         self._log_cols: list = []
+        # NLP
+        self._tfidf_cols: list = []
+        self._tfidf_vectorizers: dict = {}
+        # Time-series
+        self._cyclical_cols: dict = {}    # col → period
+        self._rolling_sort_col: str | None = None
+        self._rolling_num_cols: list = []
 
     # ------------------------------------------------------------------
     # Public API
@@ -100,26 +108,37 @@ class AutoFeatureEngineer:
     # ------------------------------------------------------------------
 
     def _deep_feature_synthesis(self, X: pd.DataFrame, fit: bool = True) -> pd.DataFrame:
+        # ── Stage 0: NLP on text columns ─────────────────────────────────────
+        X = self._apply_tfidf(X, fit=fit)
+
+        # ── Stage 1 (fit): Log transforms + ratio pairs + cyclical + rolling ──
+        num_cols = X.select_dtypes(include=np.number).columns.tolist()
+
+        # Cyclical & rolling features from temporal components
+        X = self._synthesize_cyclical_features(X, fit=fit)
+        X = self._synthesize_rolling_features(X, fit=fit)
+
+        # Refresh num_cols after cyclical drops
         num_cols = X.select_dtypes(include=np.number).columns.tolist()
 
         if fit:
-            # 1. Log transforms for positive skewed cols
-            self._log_cols = []
-            for col in num_cols:
-                if X[col].min() > 0 and abs(X[col].skew()) > 1.0:
-                    self._log_cols.append(col)
+            # Log transforms for positive skewed cols
+            self._log_cols = [
+                col for col in num_cols
+                if X[col].min() > 0 and abs(X[col].skew()) > 1.0
+            ]
 
-            # 2. Ratio features (top pairs by variance)
+            # Ratio features (top pairs by variance)
             self._ratio_pairs = []
             if len(num_cols) >= 2:
                 variances = X[num_cols].var().sort_values(ascending=False)
-                top_cols = variances.head(min(10, len(num_cols))).index.tolist()
+                top_cols  = variances.head(min(10, len(num_cols))).index.tolist()
                 for a, b in combinations(top_cols, 2):
                     self._ratio_pairs.append((a, b))
                     if len(self._ratio_pairs) >= 30:
                         break
 
-            # 3. Polynomial interactions (degree 2, no bias) on top-N cols
+            # Polynomial interactions (degree 2, no bias) on top-N cols
             self._poly_source_cols = []
             if len(num_cols) >= 2:
                 top_n = min(8, len(num_cols))
@@ -131,41 +150,174 @@ class AutoFeatureEngineer:
         # Apply log transforms
         for col in self._log_cols:
             if col in X.columns:
-                X[f"log1p_{col}"] = np.log1p(X[col].clip(lower=0))
+                X[f"log1p_{col}"] = np.log1p(X[col].clip(lower=0)).astype("float32")
 
         # Apply ratio features
         for a, b in self._ratio_pairs:
             if a in X.columns and b in X.columns:
                 denom = X[b].replace(0, np.nan)
-                X[f"ratio_{a}_over_{b}"] = X[a] / denom
-                X[f"ratio_{a}_over_{b}"] = X[f"ratio_{a}_over_{b}"].fillna(0)
+                X[f"ratio_{a}_over_{b}"] = (X[a] / denom).fillna(0).astype("float32")
 
         # Apply polynomial interactions
         if self._poly is not None and self._poly_source_cols:
             src_present = [c for c in self._poly_source_cols if c in X.columns]
             if src_present:
-                poly_arr = self._poly.transform(X[src_present].fillna(0))
+                poly_arr  = self._poly.transform(X[src_present].fillna(0))
                 poly_names = self._poly.get_feature_names_out(src_present)
-                # Only add interaction terms (x0 x1 style), not original cols
                 for i, name in enumerate(poly_names):
-                    if " " in name:  # interaction term
-                        clean_name = f"poly_{name.replace(' ', '_x_')}"
-                        X[clean_name] = poly_arr[:, i]
+                    if " " in name:   # interaction term only
+                        clean = f"poly_{name.replace(' ', '_x_')}"
+                        X[clean] = poly_arr[:, i].astype("float32")
 
         # Cap total features
         if fit:
-            non_target = [c for c in X.columns]
+            non_target = list(X.columns)
             if len(non_target) > self.max_generated_features:
-                # Keep original + highest variance generated
                 orig_cols = set(num_cols)
-                gen_cols = [c for c in non_target if c not in orig_cols]
-                gen_var = X[gen_cols].var().sort_values(ascending=False)
-                keep_gen = gen_var.head(
+                gen_cols  = [c for c in non_target if c not in orig_cols]
+                gen_var   = X[gen_cols].var().sort_values(ascending=False)
+                keep_gen  = gen_var.head(
                     self.max_generated_features - len(orig_cols)).index.tolist()
                 X = X[list(orig_cols) + keep_gen]
             self._generated_feature_names = X.columns.tolist()
 
+        # Memory optimisation: downcast all floats to float32
+        X = self._downcast_dtypes(X)
         return X
+
+    # ------------------------------------------------------------------
+    # Tabular NLP
+    # ------------------------------------------------------------------
+
+    def _detect_text_cols(self, X: pd.DataFrame) -> list:
+        """Flag object columns with avg token count ≥ 3 as free-text."""
+        text_cols = []
+        for col in X.select_dtypes(include="object").columns:
+            mean_tokens = X[col].dropna().str.split().str.len().mean()
+            if mean_tokens is not None and mean_tokens >= 3:
+                text_cols.append(col)
+        return text_cols
+
+    def _apply_tfidf(self, X: pd.DataFrame, fit: bool = True,
+                     max_features: int = 30) -> pd.DataFrame:
+        """
+        Fit/transform TF-IDF vectorizers on detected text columns.
+        Produces at most `max_features` dense columns per text column.
+        The source text column is dropped after transformation.
+        """
+        if fit:
+            self._tfidf_cols = self._detect_text_cols(X)
+            self._tfidf_vectorizers = {}
+            for col in self._tfidf_cols:
+                vec = TfidfVectorizer(
+                    max_features=max_features,
+                    sublinear_tf=True,        # log(1+tf)
+                    strip_accents="unicode",
+                    ngram_range=(1, 2),        # unigrams + bigrams
+                    min_df=2,
+                )
+                vec.fit(X[col].fillna("").astype(str))
+                self._tfidf_vectorizers[col] = vec
+                self._log(f"TF-IDF fitted on '{col}' "
+                          f"({len(vec.get_feature_names_out())} terms).")
+
+        for col in self._tfidf_cols:
+            if col not in X.columns:
+                continue
+            vec = self._tfidf_vectorizers.get(col)
+            if vec is None:
+                continue
+            tfidf_arr = vec.transform(
+                X[col].fillna("").astype(str)
+            ).toarray().astype("float32")
+            feat_names = [f"tfidf_{col}_{t}" for t in vec.get_feature_names_out()]
+            tfidf_df   = pd.DataFrame(tfidf_arr, columns=feat_names, index=X.index)
+            X = pd.concat([X.drop(columns=[col]), tfidf_df], axis=1)
+
+        return X
+
+    # ------------------------------------------------------------------
+    # Time-Series: Cyclical & Rolling Features
+    # ------------------------------------------------------------------
+
+    _CYCLE_MAP = {   # column suffix → period
+        "_month": 12,
+        "_dow":    7,
+        "_day":   31,
+        "_hour":  24,
+    }
+
+    def _synthesize_cyclical_features(self, X: pd.DataFrame,
+                                       fit: bool = True) -> pd.DataFrame:
+        """
+        Detect raw temporal component columns and emit sine/cosine encodings.
+        Eliminates ordinal discontinuity (e.g. month 12 → month 1).
+        """
+        if fit:
+            self._cyclical_cols = {}
+            for col in X.columns:
+                for suffix, period in self._CYCLE_MAP.items():
+                    if col.endswith(suffix) and pd.api.types.is_numeric_dtype(X[col]):
+                        self._cyclical_cols[col] = period
+                        break
+
+        for col, period in self._cyclical_cols.items():
+            if col not in X.columns:
+                continue
+            radians = 2 * np.pi * X[col] / period
+            X[f"{col}_sin"] = np.sin(radians).astype("float32")
+            X[f"{col}_cos"] = np.cos(radians).astype("float32")
+            X.drop(columns=[col], inplace=True)
+
+        return X
+
+    def _synthesize_rolling_features(self, X: pd.DataFrame,
+                                      fit: bool = True,
+                                      windows: list | None = None) -> pd.DataFrame:
+        """
+        Compute rolling mean/std over numeric cols sorted by a detected *_year col.
+        Windows default to [3, 7] rows.
+        """
+        windows = windows or [3, 7]
+        if fit:
+            year_cols = [c for c in X.columns if c.endswith("_year")]
+            self._rolling_sort_col = year_cols[0] if year_cols else None
+            self._rolling_num_cols = (
+                X.select_dtypes(include=np.number)
+                 .columns.difference(year_cols)
+                 .tolist()[:6]          # cap at 6 source cols
+            )
+
+        if not self._rolling_sort_col or self._rolling_sort_col not in X.columns:
+            return X
+
+        df_sorted = X.sort_values(self._rolling_sort_col)
+        for col in self._rolling_num_cols:
+            if col not in df_sorted.columns:
+                continue
+            for w in windows:
+                X[f"{col}_roll{w}_mean"] = (
+                    df_sorted[col].rolling(w, min_periods=1).mean()
+                    .reindex(X.index).astype("float32")
+                )
+                X[f"{col}_roll{w}_std"] = (
+                    df_sorted[col].rolling(w, min_periods=1).std()
+                    .fillna(0).reindex(X.index).astype("float32")
+                )
+        return X
+
+    # ------------------------------------------------------------------
+    # Memory utility
+    # ------------------------------------------------------------------
+
+    def _downcast_dtypes(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Downcast float64 → float32 and int64 → smallest int type."""
+        for col in df.columns:
+            if pd.api.types.is_float_dtype(df[col]):
+                df[col] = pd.to_numeric(df[col], downcast="float")
+            elif pd.api.types.is_integer_dtype(df[col]):
+                df[col] = pd.to_numeric(df[col], downcast="integer")
+        return df
 
     # ------------------------------------------------------------------
     # Feature Selection
